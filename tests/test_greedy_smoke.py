@@ -365,21 +365,13 @@ class TestReferencePacking:
         block_type = type(array.blocks)
         original = block_type.__getitem__
         reads = []
-        searches = []
-        search = np.searchsorted
 
         def read(indexer, key):
             if indexer.array.path == "call_genotype":
                 reads.append(key)
             return original(indexer, key)
 
-        def searchsorted(columns, value, *args, **kwargs):
-            searches.append(value)
-            assert columns is catalog.columns
-            return search(columns, value, *args, **kwargs)
-
         monkeypatch.setattr(block_type, "__getitem__", read)
-        monkeypatch.setattr(haplotypes.np, "searchsorted", searchsorted)
         packed = catalog.packed.open("w+")
         try:
             actual_blocks = sum(
@@ -389,7 +381,6 @@ class TestReferencePacking:
         finally:
             haplotypes.close_mapping(packed)
         assert actual_blocks == expected_blocks == len(reads)
-        assert len(searches) == 2 * len(chunks)
         assert len(set(reads)) == len(reads)
         actual = catalog.packed.open()
         expected = frozen.packed.open()

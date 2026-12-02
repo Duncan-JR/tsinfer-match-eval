@@ -82,6 +82,22 @@ Queue and live-slab limits are separate, and temporary mappings close after
 workers stop.
 Only the coordinator appends output tables.
 
+### Support-grouped ancestor panels
+
+Create a support-grouped copy of an inferred ancestor VCZ after matching its
+ancestors. The layout puts ancestors touching the same site chunks together
+with their sample metadata. Focal preparation uses the original ancestor order
+for ties.
+
+~~~sh
+uv run python -m lib.panel_layout original.zarr grouped.zarr --workers 32
+~~~
+
+For a new run with `reuse_prepared_ancestors: true`, put the grouped copy at
+`data_dir/ancestors/{name}_inferred_ancestors.zarr` and use the original matched
+`{name}_inferred_ancestors.trees` beside it. The command keeps the source panel
+and requires scratch space for one site chunk across all ancestor columns.
+
 ## Configuration
 
 `af_cutoff` and `min_region_size_kb` accept scalars or lists on each dataset.

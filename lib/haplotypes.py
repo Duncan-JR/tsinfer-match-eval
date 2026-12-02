@@ -45,7 +45,7 @@ def close_mapping(calls):
 
 @dataclasses.dataclass
 class ReferenceCatalog:
-    """Eligible ancestors in original panel-column order; bounds are site indices."""
+    """Eligible ancestors in original order; columns are physical Zarr indices."""
 
     parents: np.ndarray
     columns: np.ndarray
@@ -72,7 +72,7 @@ class ReferenceCatalog:
 
 @dataclasses.dataclass
 class FocalLayout:
-    """A panel-ordered catalog whose offsets follow cutoff admission order."""
+    """A logical catalog with offsets ordered by cutoff and physical column."""
 
     catalog: ReferenceCatalog
     admissions: np.ndarray
@@ -338,11 +338,21 @@ def _select_focal_spans(panel_path, sample_path, reference, cutoffs, choice, dir
     prefix_bytes = np.cumsum(tier_sizes)
     descriptor = MappedCalls(directory / "ancestors.bin", (int(prefix_bytes[-1]),))
     parents = np.asarray([nodes[ids[col]] for col in columns], dtype=np.int32)
+    logical_order = slice(None)
+    if "sample_original_index" in panel:
+        original_columns = panel["sample_original_index"][:]
+        logical_order = np.argsort(original_columns[columns], kind="stable")
     catalog = ReferenceCatalog(
-        parents, columns, seeds, starts, stops, offsets, descriptor
+        parents[logical_order],
+        columns[logical_order],
+        seeds[logical_order],
+        starts[logical_order],
+        stops[logical_order],
+        offsets[logical_order],
+        descriptor,
     )
     catalog.make_readonly()
-    return FocalLayout(catalog, admissions, prefix_bytes)
+    return FocalLayout(catalog, admissions[logical_order], prefix_bytes)
 
 
 def reference_chunks(panel_path, catalog):
@@ -352,15 +362,10 @@ def reference_chunks(panel_path, catalog):
     return np.unique(catalog.columns // width).tolist()
 
 
-def _column_chunk_slice(columns, chunk, width):
-    first = np.searchsorted(columns, chunk * width)
-    last = np.searchsorted(columns, (chunk + 1) * width)
-    return slice(first, last)
-
-
 def pack_reference_chunk(genotypes, catalog, chunk, packed):
     """Copy one physical column chunk into an existing packed buffer."""
-    selection = _column_chunk_slice(catalog.columns, chunk, genotypes.chunks[1])
+    column_blocks = catalog.columns // genotypes.chunks[1]
+    selection = np.flatnonzero(column_blocks == chunk)
     return _pack_column_chunk(
         genotypes, catalog, chunk, packed, selection, catalog.offsets[selection]
     )
@@ -478,9 +483,8 @@ def _focal_key(panel_path, sample_path, reference_path, choice, cutoffs, workers
     return digest.hexdigest()
 
 
-def _write_reference_chunk(genotypes, catalog, file_descriptor, chunk):
+def _write_reference_chunk(genotypes, catalog, file_descriptor, chunk, selection):
     """Pack one column chunk in memory, then write its contiguous cutoff spans."""
-    selection = _column_chunk_slice(catalog.columns, chunk, genotypes.chunks[1])
     lengths = catalog.stops[selection] - catalog.starts[selection]
     offsets = catalog.offsets[selection]
     order = np.argsort(offsets)
@@ -512,7 +516,10 @@ def _write_focal_reference(panel_path, layout, workers):
     """Publish the packed file with bounded, sequential writes within each span."""
     catalog = layout.catalog
     genotypes = tsinfer.vcz.open_store(panel_path)["call_genotype"]
-    chunks = np.unique(catalog.columns // genotypes.chunks[1])
+    column_blocks = catalog.columns // genotypes.chunks[1]
+    physical_order = np.argsort(column_blocks, kind="stable")
+    chunks, starts = np.unique(column_blocks[physical_order], return_index=True)
+    selections = np.split(physical_order, starts)[1:]
     with catalog.packed.path.open("wb") as stream:
         file_descriptor = stream.fileno()
         os.ftruncate(file_descriptor, catalog.packed.shape[0])
@@ -520,7 +527,7 @@ def _write_focal_reference(panel_path, layout, workers):
             _write_reference_chunk, genotypes, catalog, file_descriptor
         )
         with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-            tiles = sum(pool.map(write, chunks))
+            tiles = sum(pool.map(write, chunks, selections))
         os.fsync(file_descriptor)
     fields = (
         field.name for field in dataclasses.fields(catalog) if field.name != "packed"
@@ -533,7 +540,7 @@ def _write_focal_reference(panel_path, layout, workers):
 
 
 def _read_focal_catalog(product, tier):
-    """Read catalog metadata in panel order and describe the matching byte prefix."""
+    """Read the logical ancestor order for a cutoff and its packed byte prefix."""
     fields = (
         field.name
         for field in dataclasses.fields(ReferenceCatalog)
