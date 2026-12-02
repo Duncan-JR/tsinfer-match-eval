@@ -272,12 +272,11 @@ class MaskRuns:
     end: int
 
 
-def mask_runs(state, order, minimum, start, end, boundaries, haplotype, zero_prefix):
+def mask_runs(state, order, minimum, start, end, boundaries, haplotype, zero_rate):
     """Coalesce the same copying/HMM decisions used by stitched matching."""
-    count = greedy.cover(state, order, minimum)
-    count = greedy.filter_zero_recombination(state, count, zero_prefix)
+    count = greedy.cover(state, order, minimum, zero_rate)
     partition = greedy.partition_intervals(state, count, start, end, boundaries)
-    greedy.resolve_one_site_gaps(state, partition, haplotype, zero_prefix)
+    greedy.resolve_one_site_gaps(state, partition, haplotype, zero_rate)
     intervals = greedy.coalesce_copied(partition)
     is_gap = intervals.ancestor < 0
     first = np.ones(len(is_gap), dtype=bool)
@@ -669,7 +668,7 @@ class WorkerData:
     samples: haplotypes.SampleInput
     directory: pathlib.Path
     exact: greedy.ExactState
-    zero_recombination_prefix: np.ndarray
+    zero_rate: greedy.ZeroRateBlocks
     axis: SiteAxis
     boundaries: np.ndarray
     labels: list[dict]
@@ -710,7 +709,7 @@ def _initialise_worker(
     full_index,
     stitched_indexes,
     catalog,
-    zero_prefix,
+    zero_rate,
     labels,
     runs,
     helpers,
@@ -719,12 +718,11 @@ def _initialise_worker(
     _serial_helpers(helpers)
     boundary_sites = np.searchsorted(axis.positions, axis.inference_intervals.ravel())
     boundaries = np.unique(boundary_sites)
-    zero_prefix.flags.writeable = False
     _worker = WorkerData(
         samples,
         directory,
         greedy.make_state(catalog),
-        zero_prefix,
+        zero_rate,
         axis,
         boundaries,
         labels,
@@ -765,7 +763,7 @@ def _analyse_haplotype(task):
                 end,
                 state.boundaries,
                 haplotype,
-                state.zero_recombination_prefix,
+                state.zero_rate,
             )
             stitched_path = state.stitched[run.min_region_size_kb][index]
             stitched = stitched_path.parents_at_sites(state.axis.positions)
@@ -1053,7 +1051,7 @@ def run(config, workers):
         parameters = tsinfer.matching.hmm_parameters(
             cfg.match.sources["samples"], axis.positions
         )
-        zero_prefix = greedy.zero_recombination_prefix(parameters.recombination)
+        zero_rate = greedy.zero_rate_blocks(parameters.recombination)
         for item in products.runs:
             if item.dataset == dataset["name"]:
                 item.min_focal_region_size = utils.min_region_size_sites(
@@ -1148,7 +1146,7 @@ def run(config, workers):
                             full_index,
                             stitched_indexes,
                             catalog,
-                            zero_prefix,
+                            zero_rate,
                             labels,
                             runs,
                             config["helper_threads"],

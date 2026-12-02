@@ -42,10 +42,10 @@ VCZ arrays must have consistent variant chunks.
    Stable-sort intervals and greedily take the furthest reach. Equal reaches
    keep the first ancestor in stable panel order. Apply the minimum to whole
    touching focal unions, so short intervals can bridge retained unions.
-   Then remove every whole touching focal union containing a site adjacent to
-   a real zero-recombination transition, including unions extending into a flat
-   block. Use exact zeros in the actual HMM probabilities and leave the map
-   unchanged; the artificial first probability is excluded.
+   Keep a zero-recombination block if one donor covers it end to end. Defer
+   the block to the HMM if a cover boundary or donor switch would split it,
+   then reapply the minimum to each surviving focal union. Use exact zeros
+   in the HMM probabilities and ignore the artificial first probability.
 6. Partition copied spans and gaps within the domain and inference boundaries.
    Resolve supported one-site gaps outside zero-rate blocks separately: prefer
    the original left neighbour, then the original right neighbour, then the

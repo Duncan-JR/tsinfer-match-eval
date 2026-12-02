@@ -175,10 +175,10 @@ class MatchingModel:
     parameters: tsinfer.matching.HmmParameters
     positions: np.ndarray
     boundaries: np.ndarray
-    zero_recombination_prefix: np.ndarray
+    zero_rate: greedy.ZeroRateBlocks | None
 
 
-def prepare_model(reference, allele_mapper, parameters):
+def prepare_model(reference, allele_mapper, parameters, *, full_hmm=False):
     """Keep complete reference IDs and use the sample codebook at every site."""
     tsinfer.matching.check_ultimate_root(reference)
     positions = reference.sites_position.astype(np.int32)
@@ -186,8 +186,8 @@ def prepare_model(reference, allele_mapper, parameters):
     boundaries = np.unique(np.searchsorted(positions, intervals.ravel()))
     panel = tsls.TreeSequence(reference, alleles=allele_mapper.forward_map())
     rates = tsinfer.matching.hmm_parameters(parameters, positions)
-    zero_prefix = greedy.zero_recombination_prefix(rates.recombination)
-    return MatchingModel(panel, rates, positions, boundaries, zero_prefix)
+    zero_rate = None if full_hmm else greedy.zero_rate_blocks(rates.recombination)
+    return MatchingModel(panel, rates, positions, boundaries, zero_rate)
 
 
 def numerical_settings(parameters):
@@ -228,7 +228,7 @@ class Worker:
     positions: np.ndarray
     sequence_length: float
     boundaries: np.ndarray
-    zero_recombination_prefix: np.ndarray
+    zero_rate: greedy.ZeroRateBlocks | None
     matcher: tsls.Hmm
     match_out: np.ndarray
     numerical_settings: dict
@@ -242,7 +242,7 @@ def make_worker(model, catalog=None, packed=None):
         model.positions,
         model.panel.ts.sequence_length,
         model.boundaries,
-        model.zero_recombination_prefix,
+        model.zero_rate,
         make_hmm(model),
         np.empty(len(model.positions), dtype=np.int8),
         numerical_settings(model.parameters),
@@ -251,13 +251,10 @@ def make_worker(model, catalog=None, packed=None):
         dummy = np.full(len(model.positions), -1, dtype=np.int8)
         dummy.flags.writeable = False
         order = greedy.candidates(dummy, exact, 0, len(dummy))
-        count = greedy.cover(exact, order, 1)
-        greedy.filter_zero_recombination(exact, count, worker.zero_recombination_prefix)
+        greedy.cover(exact, order, 1, worker.zero_rate)
         catalog = exact.catalog
         partition = greedy.partition_intervals(exact, 0, 0, 0, worker.boundaries)
-        bridges = greedy.resolve_one_site_gaps(
-            exact, partition, dummy, worker.zero_recombination_prefix
-        )
+        bridges = greedy.resolve_one_site_gaps(exact, partition, dummy, worker.zero_rate)
         intervals = greedy.coalesce_copied(partition)
         residual = greedy.residual_windows(
             intervals, catalog.parents, worker.boundaries, True
@@ -396,10 +393,9 @@ def match_stitched_haplotype(
 ):
     """Match one complete canonical haplotype against a prepared reference.
 
-    Filter exact unions by size and zero-rate transitions, then resolve
-    supported one-site gaps outside zero-rate blocks.
-    Correct called bridge disagreements
-    with sample mutations. Optionally condition residual HMM gaps on adjacent
+    Trim runs at zero-rate boundaries and resolve supported one-site gaps
+    outside those blocks. Correct called bridge disagreements with sample
+    mutations. Optionally condition residual HMM gaps on adjacent
     copied parents; disabling this also removes flanking observation padding.
     """
     called = np.flatnonzero(haplotype >= 0)
@@ -409,10 +405,7 @@ def match_stitched_haplotype(
     state = worker.exact
     with performance.measure(collector, "candidate_extension_cover", "thread"):
         order = greedy.candidates(haplotype, state, start, end)
-        count = greedy.cover(state, order, minimum)
-        count = greedy.filter_zero_recombination(
-            state, count, worker.zero_recombination_prefix
-        )
+        count = greedy.cover(state, order, minimum, worker.zero_rate)
     catalog = state.catalog
     with performance.measure(
         collector, "gap_matching_assembly", "thread", inclusive=True
@@ -427,7 +420,7 @@ def match_stitched_haplotype(
                 state, count, start, end, worker.boundaries
             )
             bridges = greedy.resolve_one_site_gaps(
-                state, partition, haplotype, worker.zero_recombination_prefix
+                state, partition, haplotype, worker.zero_rate
             )
             intervals = greedy.coalesce_copied(partition)
             residual = greedy.residual_windows(
@@ -867,7 +860,10 @@ def match_stitched_samples(
         try:
             with performance.measure(collector, "reference_catalog"):
                 model = prepare_model(
-                    reference, samples.allele_mapper, cfg.match.sources["samples"]
+                    reference,
+                    samples.allele_mapper,
+                    cfg.match.sources["samples"],
+                    full_hmm=full_hmm,
                 )
             if not full_hmm:
                 native = tsinfer.config.Config.from_toml(config_path)

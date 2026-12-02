@@ -50,23 +50,38 @@ def make_state(catalog, packed=None):
     )
 
 
-def zero_recombination_prefix(recombination):
-    """Index sites incident to a zero-rate transition, excluding the r[0] sentinel.
+@dataclasses.dataclass(frozen=True)
+class ZeroRateBlocks:
+    """Allowed run endpoints and a count of sites incident to zero transitions."""
 
-    A copied component touching either endpoint of such a transition must become
-    part of an HMM gap. Its conditioned endpoints then lie outside the complete
-    zero-rate block, where switching remains possible.
-    See :func:`filter_zero_recombination`.
-    """
+    left_clip: np.ndarray
+    right_clip: np.ndarray
+    incident_prefix: np.ndarray
+
+
+def zero_rate_blocks(recombination):
+    """Index zero-rate blocks on the site axis, ignoring the initial sentinel."""
     zero = recombination[1:] == 0
+    changes = np.flatnonzero(np.diff(zero, prepend=False, append=False))
+    starts = changes[::2]
+    stops = changes[1::2] + 1
+    left_clip = np.arange(len(recombination) + 1, dtype=np.int32)
+    right_clip = left_clip.copy()
+    for start, stop in zip(starts, stops, strict=True):
+        # A boundary inside [start, stop) cannot split the block. Move
+        # a starting run to its far end and an ending run to its near end.
+        left_clip[start + 1 : stop] = stop
+        right_clip[start + 1 : stop] = start
     incident = np.zeros(len(recombination), dtype=bool)
     incident[:-1] |= zero
     incident[1:] |= zero
     prefix = np.empty(len(recombination) + 1, dtype=np.int32)
     prefix[0] = 0
     np.cumsum(incident, out=prefix[1:])
+    left_clip.flags.writeable = False
+    right_clip.flags.writeable = False
     prefix.flags.writeable = False
-    return prefix
+    return ZeroRateBlocks(left_clip, right_clip, prefix)
 
 
 def candidates(haplotype, state, start, end):
@@ -91,9 +106,9 @@ def candidates(haplotype, state, start, end):
     return np.argsort(state.candidate_left[:count], kind="stable")
 
 
-def cover(state, order, minimum):
-    """Write a cover into reusable scratch, returning its number of runs."""
-    return cover_components(
+def cover(state, order, minimum, zero_rate):
+    """Write a cover with legal switch boundaries into reusable scratch."""
+    count = cover_components(
         state.candidate_left,
         state.candidate_right,
         state.candidate_ids,
@@ -103,37 +118,15 @@ def cover(state, order, minimum):
         state.run_right,
         state.run_ids,
     )
-
-
-def filter_zero_recombination(state, count, zero_prefix):
-    """Remove whole touching focal unions incident to zero-rate transitions."""
-    return remove_zero_recombination_components(
-        state.run_left, state.run_right, state.run_ids, count, zero_prefix
+    return _trim_zero_rate_boundaries(
+        state.run_left,
+        state.run_right,
+        state.run_ids,
+        count,
+        zero_rate.left_clip,
+        zero_rate.right_clip,
+        minimum,
     )
-
-
-@numba.njit(cache=True, nogil=True)
-def remove_zero_recombination_components(left, right, ids, count, zero_prefix):
-    """Compact touching components in place, removing any incident zero-rate site.
-
-    Remove the whole component, including runs extending into a zero-rate block
-    from outside. Removing only wholly flat regions can leave incompatible pins
-    or fixed switches inside the same block.
-    """
-    written = 0
-    first = 0
-    while first < count:
-        stop = first + 1
-        while stop < count and left[stop] == right[stop - 1]:
-            stop += 1
-        if zero_prefix[right[stop - 1]] == zero_prefix[left[first]]:
-            for index in range(first, stop):
-                left[written] = left[index]
-                right[written] = right[index]
-                ids[written] = ids[index]
-                written += 1
-        first = stop
-    return written
 
 
 @numba.njit(cache=True, nogil=True)
@@ -260,6 +253,31 @@ class ResidualWindows:
     focal_runs: int
 
 
+@numba.njit(cache=True, nogil=True)
+def _trim_zero_rate_boundaries(
+    left, right, donors, count, left_clip, right_clip, minimum
+):
+    """Trim split blocks, then reapply the minimum to each surviving union."""
+    written = 0
+    first = 0
+    for run in range(count):
+        lo = left_clip[left[run]]
+        hi = right_clip[right[run]]
+        if lo >= hi:
+            continue
+        if written > first and lo != right[written - 1]:
+            if right[written - 1] - left[first] < minimum:
+                written = first
+            first = written
+        left[written] = lo
+        right[written] = hi
+        donors[written] = donors[run]
+        written += 1
+    if written > first and right[written - 1] - left[first] < minimum:
+        written = first
+    return written
+
+
 def partition_intervals(state, count, start, end, boundaries):
     """Partition copied spans and gaps without changing copying decisions."""
     arrays = _partition_intervals(
@@ -309,7 +327,7 @@ def _partition_intervals(run_left, run_right, run_ids, count, start, end, bounda
     return (left[:n], right[:n], ancestor[:n], left_neighbour[:n], right_neighbour[:n])
 
 
-def resolve_one_site_gaps(state, partition, haplotype, zero_prefix):
+def resolve_one_site_gaps(state, partition, haplotype, zero_rate):
     """Copy supported one-site gaps using their original neighbours."""
     catalog = state.catalog
     corrections, sites = _resolve_one_site_gaps(
@@ -325,7 +343,7 @@ def resolve_one_site_gaps(state, partition, haplotype, zero_prefix):
         state.prefix_best,
         state.packed,
         haplotype,
-        zero_prefix,
+        zero_rate.incident_prefix,
     )
     return OneSiteCopies(corrections, sites)
 
@@ -354,7 +372,7 @@ def _resolve_one_site_gaps(
             continue
         site = left[j]
         # Boundaries or the called domain can split a zero-rate block into
-        # one-site pieces. These remain HMM gaps after whole-union filtering.
+        # one-site pieces. The HMM handles these gaps.
         if zero_prefix[site + 1] != zero_prefix[site]:
             continue
         chosen = -1
