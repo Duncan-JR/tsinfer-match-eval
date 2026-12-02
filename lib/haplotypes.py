@@ -7,6 +7,7 @@ import functools
 import hashlib
 import itertools
 import logging
+import math
 import os
 import pathlib
 import tempfile
@@ -146,7 +147,7 @@ def prepare_samples(source, reference, jobs):
     actual = [(job.sample_id, job.ploidy_index) for job in jobs]
     if actual != expected or len(set(ids)) != len(ids):
         raise ValueError("Sample identities/order disagree with native jobs")
-    ancestral = np.asarray([site.ancestral_state for site in reference.sites()])
+    ancestral = reference.sites_ancestral_state
     alleles = store["variant_allele"].oindex[rows, :]
     mapper = tsinfer.vcz.build_allele_mapper(
         positions, ancestral, [(positions, alleles)]
@@ -276,7 +277,7 @@ def _select_focal_spans(panel_path, sample_path, reference, cutoffs, choice, dir
     positions = reference.sites_position.astype(np.int32)
     if not np.array_equal(panel["variant_position"][:], positions):
         raise ValueError("Ancestor panel and reference site axes disagree")
-    ancestral = np.asarray([site.ancestral_state for site in reference.sites()])
+    ancestral = reference.sites_ancestral_state
     if not np.array_equal(panel["variant_allele"][:, 0], ancestral):
         raise ValueError("Ancestor panel and reference polarisation disagree")
     intervals = np.asarray(reference.metadata["sequence_intervals"])
@@ -351,20 +352,30 @@ def reference_chunks(panel_path, catalog):
     return np.unique(catalog.columns // width).tolist()
 
 
-def pack_reference_chunk(genotypes, catalog, chunk, packed):
-    """Copy disjoint spans in catalog order, decoding each required tile once.
+def _column_chunk_slice(columns, chunk, width):
+    first = np.searchsorted(columns, chunk * width)
+    last = np.searchsorted(columns, (chunk + 1) * width)
+    return slice(first, last)
 
-    Sorted columns bound each job by binary search; numeric support masks keep
-    Python copying proportional to actual ancestor/block overlaps.
-    """
+
+def pack_reference_chunk(genotypes, catalog, chunk, packed):
+    """Copy one physical column chunk into an existing packed buffer."""
+    selection = _column_chunk_slice(catalog.columns, chunk, genotypes.chunks[1])
+    return _pack_column_chunk(
+        genotypes, catalog, chunk, packed, selection, catalog.offsets[selection]
+    )
+
+
+def _pack_column_chunk(genotypes, catalog, chunk, packed, selection, offsets):
+    """Decode each required tile once and copy only supported calls."""
     height, width, _ = genotypes.chunks
-    first = np.searchsorted(catalog.columns, chunk * width)
-    last = np.searchsorted(catalog.columns, (chunk + 1) * width)
-    ancestors = np.arange(first, last)
+    columns = catalog.columns[selection]
+    starts = catalog.starts[selection]
+    stops = catalog.stops[selection]
     required = set()
-    for ancestor in ancestors:
-        first = catalog.starts[ancestor] // height
-        last = (catalog.stops[ancestor] - 1) // height
+    for start, stop in zip(starts, stops, strict=True):
+        first = start // height
+        last = (stop - 1) // height
         required.update(range(first, last + 1))
     for block in sorted(required):
         tile = genotypes.blocks[block, chunk, 0]
@@ -372,33 +383,29 @@ def pack_reference_chunk(genotypes, catalog, chunk, packed):
         _pack_tile(
             tile,
             packed,
-            catalog.columns,
-            catalog.starts,
-            catalog.stops,
-            catalog.offsets,
-            ancestors,
+            columns,
+            starts,
+            stops,
+            offsets,
             block_start,
             chunk * width,
         )
         del tile
-    seed_offsets = catalog.offsets[ancestors]
-    seed_offsets = seed_offsets + catalog.seeds[ancestors] - catalog.starts[ancestors]
+    seed_offsets = offsets + catalog.seeds[selection] - starts
     if np.any(packed[seed_offsets] != 1):
         raise ValueError("An eligible ancestor seed is not called and derived")
     return len(required)
 
 
 @numba.njit(cache=True, nogil=True)
-def _pack_tile(
-    tile, packed, columns, starts, stops, offsets, ancestors, block_start, column_start
-):
-    """Copy only supported spans while releasing the GIL for other readers."""
+def _pack_tile(tile, packed, columns, starts, stops, offsets, block_start, column_start):
+    """Copy the overlap between a decoded tile and each supported span."""
     block_stop = block_start + tile.shape[0]
-    for ancestor in ancestors:
-        start = max(starts[ancestor], block_start)
-        stop = min(stops[ancestor], block_stop)
-        column = columns[ancestor] - column_start
-        offset = offsets[ancestor] + start - starts[ancestor]
+    for index in range(len(columns)):
+        start = max(starts[index], block_start)
+        stop = min(stops[index], block_stop)
+        column = columns[index] - column_start
+        offset = offsets[index] + start - starts[index]
         for site in range(start, stop):
             packed[offset + site - start] = tile[site - block_start, column, 0]
 
@@ -416,68 +423,105 @@ def focal_directory(reference_path, choice, cutoffs):
     return reference_path.parent / "focal" / f"{reference_path.stem}_{choice}_{group_id}"
 
 
-def _fingerprint_path(digest, path):
-    """Fingerprint local file identities without reading genotype tiles."""
+def _file_identity(stat):
+    identity = (
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+    )
+    return repr(identity).encode()
+
+
+def _fingerprint_batch(directory, prefix, names):
+    """Collect one batch of file identities in digest order."""
+    data = bytearray()
+    for name in names:
+        stat = (directory / name).stat()
+        data.extend(prefix)
+        data.extend(os.fsencode(name))
+        data.extend(_file_identity(stat))
+    return data
+
+
+def _fingerprint_path(digest, path, pool):
+    """Overlap filesystem metadata requests while retaining the original key."""
     resolved = path.resolve(strict=True)
     digest.update(os.fsencode(resolved))
-    if resolved.is_dir():
-        for root, directories, files in os.walk(resolved, followlinks=True):
-            directories.sort()
-            for name in sorted(files):
-                entry = pathlib.Path(root, name)
-                stat = entry.stat()
-                identity = (
-                    stat.st_dev,
-                    stat.st_ino,
-                    stat.st_size,
-                    stat.st_mtime_ns,
-                    stat.st_ctime_ns,
-                )
-                digest.update(os.fsencode(entry.relative_to(resolved)))
-                digest.update(repr(identity).encode())
-    else:
-        stat = resolved.stat()
-        digest.update(
-            repr(
-                (
-                    stat.st_dev,
-                    stat.st_ino,
-                    stat.st_size,
-                    stat.st_mtime_ns,
-                    stat.st_ctime_ns,
-                )
-            ).encode()
-        )
+    if not resolved.is_dir():
+        digest.update(_file_identity(resolved.stat()))
+        return
+    for directory, directories, files in os.walk(resolved, followlinks=True):
+        directories.sort()
+        directory = pathlib.Path(directory)
+        relative = directory.relative_to(resolved)
+        prefix = os.fsencode(relative) + b"/" if relative.parts else b""
+        batch_size = max(1, math.isqrt(len(files)))
+        batches = itertools.batched(sorted(files), batch_size)
+        fingerprint = functools.partial(_fingerprint_batch, directory, prefix)
+        for data in pool.map(fingerprint, batches):
+            digest.update(data)
 
 
-def _focal_key(panel_path, sample_path, reference_path, choice, cutoffs):
+def _focal_key(panel_path, sample_path, reference_path, choice, cutoffs, workers):
     # Use the original key for products with one tier.
     settings = cutoffs[0] if len(cutoffs) == 1 else cutoffs
     digest = hashlib.sha256(repr((choice, settings)).encode())
-    _fingerprint_path(digest, panel_path)
-    for name in ("zarr.json", "variant_position", "variant_match_eval_derived_af"):
-        path = sample_path / name
-        if path.exists():
-            _fingerprint_path(digest, path)
-    _fingerprint_path(digest, reference_path)
+    with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+        _fingerprint_path(digest, panel_path, pool)
+        for name in ("zarr.json", "variant_position", "variant_match_eval_derived_af"):
+            path = sample_path / name
+            if path.exists():
+                _fingerprint_path(digest, path, pool)
+        _fingerprint_path(digest, reference_path, pool)
     return digest.hexdigest()
 
 
+def _write_reference_chunk(genotypes, catalog, file_descriptor, chunk):
+    """Pack one column chunk in memory, then write its contiguous cutoff spans."""
+    selection = _column_chunk_slice(catalog.columns, chunk, genotypes.chunks[1])
+    lengths = catalog.stops[selection] - catalog.starts[selection]
+    offsets = catalog.offsets[selection]
+    order = np.argsort(offsets)
+    ordered_lengths = lengths[order]
+    ordered_offsets = offsets[order]
+    buffer_ends = np.cumsum(ordered_lengths, dtype=np.int64)
+    buffer_starts = buffer_ends - ordered_lengths
+    buffer_offsets = np.empty_like(offsets)
+    buffer_offsets[order] = buffer_starts
+    buffer = np.empty(buffer_ends[-1], dtype=np.int8)
+    tiles = _pack_column_chunk(
+        genotypes, catalog, chunk, buffer, selection, buffer_offsets
+    )
+
+    # A cutoff tier is contiguous in the published file. Other column
+    # chunks occupy the gaps between this chunk's spans in different tiers.
+    breaks = np.flatnonzero(np.diff(ordered_offsets) != ordered_lengths[:-1]) + 1
+    starts = np.concatenate(([0], breaks))
+    stops = np.concatenate((breaks, [len(order)]))
+    for first, stop in zip(starts, stops, strict=True):
+        span = buffer[buffer_starts[first] : buffer_ends[stop - 1]]
+        written = os.pwrite(file_descriptor, span, int(ordered_offsets[first]))
+        if written != span.nbytes:
+            raise OSError("Incomplete focal reference payload write")
+    return tiles
+
+
 def _write_focal_reference(panel_path, layout, workers):
-    """Write disjoint spans directly into the product's only genotype buffer."""
+    """Publish the packed file with bounded, sequential writes within each span."""
     catalog = layout.catalog
     genotypes = tsinfer.vcz.open_store(panel_path)["call_genotype"]
     chunks = np.unique(catalog.columns // genotypes.chunks[1])
-    catalog.packed.path.touch()
-    packed = catalog.packed.open("w+")
-    try:
-        pack = functools.partial(pack_reference_chunk, genotypes, catalog, packed=packed)
+    with catalog.packed.path.open("wb") as stream:
+        file_descriptor = stream.fileno()
+        os.ftruncate(file_descriptor, catalog.packed.shape[0])
+        write = functools.partial(
+            _write_reference_chunk, genotypes, catalog, file_descriptor
+        )
         with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-            tiles = sum(pool.map(pack, chunks))
-        if isinstance(packed, np.memmap):
-            packed.flush()
-    finally:
-        close_mapping(packed)
+            tiles = sum(pool.map(write, chunks))
+        os.fsync(file_descriptor)
     fields = (
         field.name for field in dataclasses.fields(catalog) if field.name != "packed"
     )
@@ -541,7 +585,9 @@ def prepare_focal_reference(
     started = time.perf_counter()
     with (directory / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        key = _focal_key(panel_path, sample_path, reference_path, choice, cutoffs)
+        key = _focal_key(
+            panel_path, sample_path, reference_path, choice, cutoffs, workers
+        )
         product = directory / key
         converted = not product.is_dir()
         if converted:
@@ -556,7 +602,7 @@ def prepare_focal_reference(
                     )
                     tiles = _write_focal_reference(panel_path, layout, workers)
                     verified_key = _focal_key(
-                        panel_path, sample_path, reference_path, choice, cutoffs
+                        panel_path, sample_path, reference_path, choice, cutoffs, workers
                     )
                     if verified_key != key:
                         raise RuntimeError(

@@ -74,11 +74,12 @@ first through last called site, or the full axis for an all-missing haplotype.
 Greedy copying stays fixed; each residual HMM optimum is conditional on its
 available anchors and native numerical settings.
 
-The coordinator opens the shared genotypes and writable reference mapping.
-Packing and worker setup finish before bounded sample loading starts; the
-mapping is read-only during matching. One persistent matching thread pool owns
-private HMMs and scratch. Loading continues while matching. Queue and live-slab
-limits are separate, and temporary mappings close after workers stop.
+Reference preparation writes supported calls using one bounded buffer per
+active packing worker. Greedy matching loads the prepared calls into a shared
+read-only array before sample loading starts. One persistent matching thread
+pool owns private HMMs and scratch. Sample loading continues while matching.
+Queue and live-slab limits are separate, and temporary mappings close after
+workers stop.
 Only the coordinator appends output tables.
 
 ## Configuration
