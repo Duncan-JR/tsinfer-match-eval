@@ -512,14 +512,19 @@ def _write_reference_chunk(genotypes, catalog, file_descriptor, chunk, selection
     return tiles
 
 
+def _column_jobs(genotypes, catalog):
+    """Group catalog rows by physical column chunk."""
+    column_blocks = catalog.columns // genotypes.chunks[1]
+    physical_order = np.argsort(column_blocks, kind="stable")
+    chunks, starts = np.unique(column_blocks[physical_order], return_index=True)
+    return chunks, np.split(physical_order, starts)[1:]
+
+
 def _write_focal_reference(panel_path, layout, workers):
     """Publish the packed file with bounded, sequential writes within each span."""
     catalog = layout.catalog
     genotypes = tsinfer.vcz.open_store(panel_path)["call_genotype"]
-    column_blocks = catalog.columns // genotypes.chunks[1]
-    physical_order = np.argsort(column_blocks, kind="stable")
-    chunks, starts = np.unique(column_blocks[physical_order], return_index=True)
-    selections = np.split(physical_order, starts)[1:]
+    chunks, selections = _column_jobs(genotypes, catalog)
     with catalog.packed.path.open("wb") as stream:
         file_descriptor = stream.fileno()
         os.ftruncate(file_descriptor, catalog.packed.shape[0])
@@ -537,6 +542,57 @@ def _write_focal_reference(panel_path, layout, workers):
         arrays.update(admissions=layout.admissions, prefix_bytes=layout.prefix_bytes)
     np.savez(catalog.packed.path.with_name("catalog.npz"), **arrays)
     return tiles
+
+
+@dataclasses.dataclass(frozen=True)
+class PackedReference:
+    catalog: ReferenceCatalog
+    calls: np.ndarray
+
+
+@dataclasses.dataclass
+class InMemoryReference:
+    """Keep one prepared reference alive across trials of the same cutoff."""
+
+    packed: PackedReference | None = None
+
+    def prepare(
+        self, panel_path, sample_path, reference, cutoff, choice, workers, collector
+    ):
+        tiles = 0
+        converted = self.packed is None
+        if converted:
+            with performance.measure(collector, "reference_conversion"):
+                catalog = prepare_reference(
+                    panel_path, sample_path, reference, cutoff, choice, pathlib.Path()
+                )
+                calls = np.empty(catalog.packed.shape, dtype=np.int8)
+                genotypes = tsinfer.vcz.open_store(panel_path)["call_genotype"]
+                chunks, selections = _column_jobs(genotypes, catalog)
+
+                def pack(chunk, selection):
+                    return _pack_column_chunk(
+                        genotypes,
+                        catalog,
+                        chunk,
+                        calls,
+                        selection,
+                        catalog.offsets[selection],
+                    )
+
+                with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+                    tiles = sum(pool.map(pack, chunks, selections))
+                calls.flags.writeable = False
+                self.packed = PackedReference(catalog, calls)
+                logger.info(
+                    "Packed focal reference into RAM (%d genotype tiles, %d bytes)",
+                    tiles,
+                    calls.nbytes,
+                )
+        if collector is not None:
+            collector.count(ancestor_blocks_read=tiles)
+            collector.diagnostics["focal_reference_converted"] = converted
+        return self.packed
 
 
 def _read_focal_catalog(product, tier):

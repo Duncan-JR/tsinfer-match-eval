@@ -82,6 +82,11 @@ Queue and live-slab limits are separate, and temporary mappings close after
 workers stop.
 Only the coordinator appends output tables.
 
+Greedy performance trials pack supported calls directly into RAM. A streamed
+trial and its resident counterpart share that array when both are requested.
+The streaming timer includes the pack. The resident timer starts after
+preloading samples.
+
 ### Support-grouped ancestor panels
 
 Create a support-grouped copy of an inferred ancestor VCZ after matching its

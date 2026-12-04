@@ -774,6 +774,7 @@ def match_stitched_samples(
     window: performance.Window | None = None,
     full_hmm: bool = False,
     af_cutoffs: list[float] | None = None,
+    memory_reference: haplotypes.InMemoryReference | None = None,
 ) -> int:
     """Share one immutable tsls panel and stream bounded whole-haplotype jobs.
 
@@ -868,19 +869,32 @@ def match_stitched_samples(
             if not full_hmm:
                 native = tsinfer.config.Config.from_toml(config_path)
                 with performance.measure(collector, "reference_prepare", inclusive=True):
-                    catalog = haplotypes.prepare_focal_reference(
-                        native.ancestors[0].path,
-                        samples.path,
-                        ancestors_ts_path,
-                        reference,
-                        af_cutoff,
-                        focal_choice,
-                        workers,
-                        collector,
-                        af_cutoffs=af_cutoffs,
-                    )
-                with performance.measure(collector, "reference_reload"):
-                    packed = catalog.read_packed()
+                    if memory_reference is None:
+                        catalog = haplotypes.prepare_focal_reference(
+                            native.ancestors[0].path,
+                            samples.path,
+                            ancestors_ts_path,
+                            reference,
+                            af_cutoff,
+                            focal_choice,
+                            workers,
+                            collector,
+                            af_cutoffs=af_cutoffs,
+                        )
+                    else:
+                        prepared_calls = memory_reference.prepare(
+                            native.ancestors[0].path,
+                            samples.path,
+                            reference,
+                            af_cutoff,
+                            focal_choice,
+                            workers,
+                            collector,
+                        )
+                        catalog, packed = prepared_calls.catalog, prepared_calls.calls
+                if memory_reference is None:
+                    with performance.measure(collector, "reference_reload"):
+                        packed = catalog.read_packed()
             if collector is not None:
                 slab_sizes = sorted(
                     [

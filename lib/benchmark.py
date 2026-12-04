@@ -186,8 +186,8 @@ def _native_reader(cfg, reference, jobs, cache_size, workers):
 
 
 @performance.sample_memory()
-def trial(spec_path):
-    """Measure in a fresh process, recording dependency revisions in the suite."""
+def trial(spec_path, memory_reference=None):
+    """Measure one trial, reusing its in-memory ancestor pack when available."""
     spec = json.loads(spec_path.read_text())
     config, run = spec["config"], spec["run"]
     folder = spec_path.parent
@@ -235,7 +235,9 @@ def trial(spec_path):
             "full_hmm": run["method"] == "full_hmm",
         }
         if run["method"] == "greedy":
-            kwargs["af_cutoffs"] = utils.parameter_values(dataset["af_cutoff"])
+            if memory_reference is None:
+                memory_reference = haplotypes.InMemoryReference()
+            kwargs["memory_reference"] = memory_reference
         if run["mode"] == "from_reference":
             with window:
                 workers = matching.match_stitched_samples(
@@ -301,12 +303,17 @@ def trial(spec_path):
 
 
 def _launch(spec_path, config):
-    """Sample private process-tree memory; kill the entire session on timeout."""
+    return _launch_trials([spec_path], config)[0]
+
+
+def _launch_trials(spec_paths, config):
+    """Measure one child process, retaining the ancestor pack between its trials."""
+    spec_path = spec_paths[0]
+    specs = [json.loads(path.read_text()) for path in spec_paths]
     settings = config["performance"]
     samples = []
     error = ""
     started = time.perf_counter()
-    spec = json.loads(spec_path.read_text())
     utils.configure_helpers(config["helper_threads"])
     env = os.environ.copy()
     env["MATCH_EVAL_MEMORY_INTERVAL_S"] = str(settings["rss_sample_interval_s"])
@@ -326,7 +333,7 @@ def _launch(spec_path, config):
         env["MATCH_EVAL_MEMORY_DIR"] = str(memory_root)
         env["MATCH_EVAL_TEMP_DIR"] = mapped_root
         with subprocess.Popen(
-            [sys.executable, "-m", "lib.benchmark", "trial", str(spec_path)],
+            [sys.executable, "-m", "lib.benchmark", "trial", *map(str, spec_paths)],
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -334,6 +341,12 @@ def _launch(spec_path, config):
         ) as child:
             try:
                 while child.poll() is None:
+                    following = memory_root / "phase_1"
+                    phase = int(following.exists())
+                    phase_path = memory_root / f"phase_{phase}"
+                    phase_started = (
+                        float(phase_path.read_text()) if phase_path.exists() else started
+                    )
                     snapshots = [
                         json.loads(path.read_text())
                         for path in memory_root.glob("memory_*.json")
@@ -363,12 +376,12 @@ def _launch(spec_path, config):
                             "oldest_sample_age_s": max(ages, default=0),
                         }
                     )
-                    if time.perf_counter() - started > settings["trial_timeout_s"]:
+                    if time.perf_counter() - phase_started > settings["trial_timeout_s"]:
                         error = (
                             f"Trial exceeded timeout ({settings['trial_timeout_s']} s)"
                         )
                     if (
-                        spec["run"]["mode"] == "resident_match"
+                        specs[phase]["run"]["mode"] == "resident_match"
                         and private > settings["resident_max_private_mib"] * 1024**2
                     ):
                         error = (
@@ -385,9 +398,52 @@ def _launch(spec_path, config):
                 if child.poll() is None:
                     os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
-        history_root = spec_path.parent / "memory_history"
-        shutil.copytree(memory_root, history_root)
         observation_finished = time.perf_counter()
+        results = []
+        for index, path in enumerate(spec_paths):
+            phase_file = memory_root / f"phase_{index}"
+            phase_start = (
+                float(phase_file.read_text())
+                if index and phase_file.exists()
+                else started
+            )
+            next_phase = memory_root / f"phase_{index + 1}"
+            phase_end = (
+                float(next_phase.read_text())
+                if next_phase.exists()
+                else observation_finished
+            )
+            phase_samples = [
+                row for row in samples if phase_start <= row["timestamp"] <= phase_end
+            ]
+            history_root = path.parent / "memory_history"
+            shutil.copytree(memory_root, history_root)
+            completed = (memory_root / f"done_{index}").exists()
+            results.append(
+                _summarise_trial(
+                    path,
+                    settings,
+                    phase_samples,
+                    history_root,
+                    phase_start,
+                    phase_end,
+                    "" if completed else error,
+                    0 if completed else child.returncode,
+                )
+            )
+        return results
+
+
+def _summarise_trial(
+    spec_path,
+    settings,
+    samples,
+    history_root,
+    started,
+    observation_finished,
+    error,
+    returncode,
+):
     process_histories = []
     for path in history_root.glob("memory_*.jsonl"):
         records = [json.loads(line) for line in path.open() if line.endswith("\n")]
@@ -409,10 +465,10 @@ def _launch(spec_path, config):
     _write_csv(spec_path.parent / "memory_samples.csv", samples)
     result_path = spec_path.parent / "result.json"
     result = json.loads(result_path.read_text()) if result_path.exists() else {}
-    if error or not result or child.returncode != 0:
+    if error or not result or returncode != 0:
         result["status"] = "failed"
         result["error"] = error or result.get(
-            "error", f"Trial exited {child.returncode}; see trial.log"
+            "error", f"Trial exited {returncode}; see trial.log"
         )
         if settings["quality_checks"] and "window" in result and "quality" not in result:
             result["quality"] = {"status": "failed", "error": result["error"]}
@@ -439,7 +495,7 @@ def _launch(spec_path, config):
         right - left for left, right in itertools.pairwise(boundaries)
     )
     result["memory_process_histories"] = process_histories
-    result["memory_snapshot_directory"] = str(memory_root)
+    result["memory_snapshot_directory"] = str(history_root)
     result["memory_longest_process_observation_gap_s"] = max(
         (history["longest_gap_s"] for history in process_histories), default=0
     )
@@ -818,16 +874,35 @@ def run_suite(config, allocation, config_paths=None):
             shutil.copy2(path, folder / f"source_config_{index}.yaml")
     runs = trial_runs(config)
     results = {}
+    batches = {}
     for run in runs:
         run_id = run["run_id"]
         trial_folder = folder / run_id
         trial_folder.mkdir()
         spec = trial_folder / "trial.json"
         spec.write_text(json.dumps({"config": config, "run": run}, indent=2) + "\n")
-        logger.info("Starting %s", run_id)
-        results[run_id] = _launch(spec, config)
+        key = run_id
+        if run["method"] == "greedy":
+            key = (
+                run["dataset"],
+                run["repeat"],
+                run["requested_workers"],
+                run["af_cutoff"],
+            )
+        batches.setdefault(key, []).append((run["mode"], run_id, spec))
+    for batch in batches.values():
+        ordered = sorted(batch)
+        _, run_ids, specs = zip(*ordered, strict=True)
+        logger.info("Starting %s", ", ".join(run_ids))
+        measured = (
+            _launch_trials(specs, config)
+            if len(specs) > 1
+            else [_launch(specs[0], config)]
+        )
+        results.update(zip(run_ids, measured, strict=True))
         _write_suite_results(folder, config, runs, results)
-        logger.info("Finished %s: %s", run_id, results[run_id]["status"])
+        for run_id in run_ids:
+            logger.info("Finished %s: %s", run_id, results[run_id]["status"])
     _complete_suite(folder, config, results)
     return folder
 
@@ -1136,14 +1211,26 @@ def main():
     suite_parser.add_argument("config", type=pathlib.Path)
     suite_parser.add_argument("--allocation", type=int, required=True)
     trial_parser = commands.add_parser("trial")
-    trial_parser.add_argument("spec", type=pathlib.Path)
+    trial_parser.add_argument("spec", type=pathlib.Path, nargs="+")
     resume_parser = commands.add_parser("resume")
     resume_parser.add_argument("folder", type=pathlib.Path)
     resume_parser.add_argument("--allocation", type=int, required=True)
     resume_parser.add_argument("--backup-dir", type=pathlib.Path, required=True)
     args = parser.parse_args()
     if args.command == "trial":
-        return 0 if trial(args.spec) else 1
+        memory_reference = haplotypes.InMemoryReference()
+        memory_directory = os.environ.get("MATCH_EVAL_MEMORY_DIR")
+        ok = True
+        for index, spec in enumerate(args.spec):
+            if memory_directory is not None:
+                directory = pathlib.Path(memory_directory)
+                marker = directory / "phase.tmp"
+                marker.write_text(str(time.perf_counter()))
+                marker.replace(directory / f"phase_{index}")
+            ok = trial(spec, memory_reference) and ok
+            if memory_directory is not None:
+                (directory / f"done_{index}").touch()
+        return 0 if ok else 1
     logging.basicConfig(level=logging.INFO)
     if args.command == "resume":
         resume_suite(args.folder, args.allocation, args.backup_dir)

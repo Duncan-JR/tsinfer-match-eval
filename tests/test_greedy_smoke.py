@@ -972,3 +972,29 @@ class TestStageTimings:
             assert native.calls == 0
             if kind == "one_site_gap":
                 assert counts["one_site_gap_sites"] == 1
+
+
+class TestInMemoryBenchmark:
+    def test_streaming_and_resident_share_one_pack(
+        self, tiny_config, tmp_path, monkeypatch
+    ):
+        settings = tiny_config["performance"]
+        settings.update(
+            methods=["greedy"],
+            modes=["resident_match", "from_reference"],
+            quality_checks=False,
+        )
+        folder = tmp_path / "suite"
+        monkeypatch.setattr(benchmark, "output_directory", lambda config: folder)
+        monkeypatch.setattr(benchmark, "_manifest", lambda *args: {})
+        benchmark.run_suite(tiny_config, benchmark.required_allocation(tiny_config))
+        rows = {row["mode"]: row for row in csv.DictReader((folder / "runs.csv").open())}
+        streaming = rows["from_reference"]
+        resident = rows["resident_match"]
+        assert int(streaming["ancestor_blocks_read"]) > 0
+        assert int(resident["ancestor_blocks_read"]) == 0
+        assert streaming["packed_calls"] == resident["packed_calls"]
+        assert not list(tmp_path.rglob("ancestors.bin"))
+        left = tskit.load(folder / streaming["run_id"] / "samples_raw.trees")
+        right = tskit.load(folder / resident["run_id"] / "samples_raw.trees")
+        left.tables.assert_equals(right.tables, ignore_provenance=True)
